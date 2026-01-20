@@ -2,43 +2,36 @@
 #include "pico/stdlib.h"
 
 // -------------------------------------------------------------------
-// TensorFlow Lite Micro (via pico-tflmicro)
+// TensorFlow Lite Micro
 // -------------------------------------------------------------------
-// Biblioteca disponível em: git clone https://github.com/raspberrypi/pico-tflmicro.git
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/micro/tflite_bridge/micro_error_reporter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
-// Modelo convertido em array C (gerado via xxd -i no Colab)
+// IMPORTANTE: Este arquivo deve conter o array 'unsigned char model_tflite[]'
+// gerado pelo comando xxd no Python.
 #include "wine_mlp_float.h"
 
-// API em C que será chamada pelo main.c
 #include "tflm_wrapper.h"
 
-// -------------------------------------------------------------------
-// Objetos estáticos do TFLM
-// -------------------------------------------------------------------
 namespace {
 
-// tamanho da arena de tensores (ajuste se der erro de memória)
+// Arena de memória para o TensorFlow (8KB costuma ser suficiente para modelos pequenos)
 constexpr int kTensorArenaSize = 8 * 1024;
 alignas(16) static uint8_t tensor_arena[kTensorArenaSize];
 
-// logger de erros
 static tflite::MicroErrorReporter micro_error_reporter;
 static tflite::ErrorReporter* error_reporter = &micro_error_reporter;
 
-// modelo e intérprete
 static const tflite::Model* model = nullptr;
-
-// registrador de operações (número de ops que vamos registrar)
-static tflite::MicroMutableOpResolver<4> resolver;
-
-// intérprete e tensores de entrada/saída
 static tflite::MicroInterpreter* interpreter = nullptr;
 static TfLiteTensor* input_tensor = nullptr;
 static TfLiteTensor* output_tensor = nullptr;
+
+// Resolver de operações: ajustado para 4 operações (FC, Relu, Softmax, Reshape)
+// Se seu modelo usar mais tipos de camadas, aumente este número.
+static tflite::MicroMutableOpResolver<10> resolver; 
 
 }  // namespace
 
@@ -46,83 +39,75 @@ static TfLiteTensor* output_tensor = nullptr;
 // Inicializa o modelo TFLM
 // -------------------------------------------------------------------
 int tflm_init_model(void) {
-    // Aponta para o modelo dentro do array iris_mlp_float_tflite
+    // Carrega o modelo do array gerado (wine_mlp_float_tflite é o nome da variável no wine_mlp_float.h)
     model = tflite::GetModel(wine_mlp_float_tflite);
-    if (model == nullptr) {
-        printf("Erro: modelo nulo.\n");
+    
+    if (model->version() != TFLITE_SCHEMA_VERSION) {
+        printf("Erro: versao do schema do modelo incompativel.\n");
         return -1;
     }
 
-    // Registrar apenas as operações usadas pelo MLP do Iris
-    // (FullyConnected + Relu + Softmax + Reshape)
+    // Registra as operações necessárias para rodar a rede neural.
+    // O modelo do Wine usa basicamente Dense (FullyConnected) e ativações.
     resolver.AddFullyConnected();
     resolver.AddRelu();
     resolver.AddSoftmax();
     resolver.AddReshape();
+    resolver.AddQuantize();   // Adicionado por precaução se houver quantização
+    resolver.AddDequantize(); // Adicionado por precaução
 
-    // Cria o intérprete estático usando a arena
+    // Cria o intérprete
     static tflite::MicroInterpreter static_interpreter(
         model,
         resolver,
         tensor_arena,
         kTensorArenaSize,
-        nullptr,  // resource variables
-        nullptr,  // profiler
-        false     // use_recording_allocator
+        nullptr,
+        nullptr
     );
-
     interpreter = &static_interpreter;
 
-    // Aloca os tensores
+    // Aloca memória para os tensores na arena
     if (interpreter->AllocateTensors() != kTfLiteOk) {
-        printf("AllocateTensors falhou.\n");
+        printf("Erro: AllocateTensors falhou.\n");
         return -2;
     }
 
-    input_tensor  = interpreter->input(0);
+    // Obtém ponteiros para entrada e saída
+    input_tensor = interpreter->input(0);
     output_tensor = interpreter->output(0);
 
     if (!input_tensor || !output_tensor) {
-        printf("Erro ao obter tensores de entrada/saida.\n");
+        printf("Erro: Nao foi possivel obter tensores de entrada/saida.\n");
         return -3;
     }
 
-    printf("TFLM inicializado com sucesso.\n");
-    printf("Dimensoes input: ");
-    for (int i = 0; i < input_tensor->dims->size; i++) {
-        printf("%d ", input_tensor->dims->data[i]);
-    }
-    printf("\n");
-
-    printf("Dimensoes output: ");
-    for (int i = 0; i < output_tensor->dims->size; i++) {
-        printf("%d ", output_tensor->dims->data[i]);
-    }
-    printf("\n");
+    // (Opcional) Debug: imprime o tamanho esperado pelo modelo
+    // printf("Input size esperado: %d\n", input_tensor->dims->data[1]); // Deve ser 13
 
     return 0;
 }
 
 // -------------------------------------------------------------------
-// Executa uma inferência no modelo Iris
+// Executa a inferência
 // -------------------------------------------------------------------
-int tflm_infer(const float in_features[4], float out_scores[3]) {
+int tflm_infer(const float in_features[13], float out_scores[3]) {
     if (!interpreter || !input_tensor || !output_tensor) {
         return -1;
     }
 
-    // Copia os 4 atributos de entrada para o tensor de input
-    for (int i = 0; i < 4; i++) {
+    // Copia as 13 features normalizadas para o tensor de entrada do modelo
+    for (int i = 0; i < 13; i++) {
         input_tensor->data.f[i] = in_features[i];
     }
 
-    // Executa o modelo
+    // Roda o modelo
     if (interpreter->Invoke() != kTfLiteOk) {
-        printf("Invoke falhou.\n");
+        printf("Erro: Invoke falhou.\n");
         return -2;
     }
 
-    // Copia as 3 saídas (uma por classe)
+    // Copia os resultados (probabilidades) para o array de saída
     for (int i = 0; i < 3; i++) {
         out_scores[i] = output_tensor->data.f[i];
     }

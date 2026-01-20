@@ -41,10 +41,9 @@ int argmax(const float v[NUM_CLASSES]) {
 }
 
 int main() {
-
     // Inicializa stdio via USB
     stdio_init_all();
-    sleep_ms(1500);
+    sleep_ms(10000);    //tempo maior para abrir o serial monitor
 
     printf("\n=== TinyML Wine - Matriz de Confusao ===\n");
 
